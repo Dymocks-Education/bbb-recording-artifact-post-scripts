@@ -77,7 +77,6 @@ else
   logger = Logger.new($stderr)
 end
 logger.level = opts[:verbose] ? Logger::DEBUG : Logger::INFO
-EventsXmlFallback.logger = logger
 
 # ---------------------------------------------------------------------------
 # Events.xml parser
@@ -106,16 +105,28 @@ module EventsXmlFallback
     }
   end
 
+  # ParticipantJoinEvent → the same user shape as the Phase 1 Postgres
+  # "user" query. Deduped per person on externalUserId (rejoins emit
+  # multiple join events, sometimes under new internal userIds). Joiners
+  # without an externalUserId (guests, dial-in) are skipped — downstream
+  # matches attendees on the external id only. isModerator is true if any
+  # of the user's join events carried the MODERATOR role.
+  # Kept in sync with EventsXmlSnapshot in post_archive_recording_artifacts.rb.
   def self.participants(events)
     users = {}
     events.xpath('/recording/event[@eventname="ParticipantJoinEvent"]').each do |event|
-      uid = event.at_xpath("userId")&.content
-      next unless uid
-      next if users.key?(uid)
-      users[uid] = {
-        "userId" => uid,
-        "extId" => event.at_xpath("externalUserId")&.content,
+      ext_id = event.at_xpath("externalUserId")&.content
+      next if ext_id.nil? || ext_id.strip.empty?
+      moderator = event.at_xpath("role")&.content == "MODERATOR"
+      if (existing = users[ext_id])
+        existing["isModerator"] ||= moderator
+        next
+      end
+      users[ext_id] = {
+        "userId" => event.at_xpath("userId")&.content,
+        "extId" => ext_id,
         "name" => event.at_xpath("name")&.content,
+        "isModerator" => moderator,
       }
     end
     users.values
@@ -198,6 +209,10 @@ module EventsXmlFallback
   end
 end
 
+# Must be assigned after the module definition — referencing the constant
+# earlier raises NameError before any processing starts.
+EventsXmlFallback.logger = logger
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -264,6 +279,7 @@ dump = {
   "meeting" => {
     "meetingId" => mid,
     "extId" => meeting_info["extId"],
+    "name" => meeting_info["name"],
     "isBreakout" => meeting_info["isBreakout"],
     "parentMeetingId" => meeting_info["parentMeetingId"],
     "sequence" => meeting_info["sequence"],
