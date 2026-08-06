@@ -6,6 +6,8 @@ Two-phase post-hook system that exports annotated slide PDFs and access manifest
 
 **Phase 1 (post_archive)** runs after the recording has archived and passed sanity, while Postgres should still have meeting data. It snapshots presentations, annotations, users, and breakout room assignments into `artifacts-metadata.json` in the raw archive. This is critical because Postgres purges meeting data ~60 minutes after the meeting ends.
 
+If the Postgres rows are already gone when Phase 1 runs (recording processing deferred to off-peak hours, rap workers paused), Phase 1 falls back to parsing the raw archive's `events.xml` and writes the same dump shape from the event trail: participant joins become `users[]` (deduped per external user id; joiners without an `externalUserId`, e.g. dial-in, are skipped), tldraw shape events are replayed into annotations, page dimensions come from the archived SVGs, and `startedAt`/`endedAt` come from the first/last event timestamps. The dump's `source` field records which path produced it (`postgres` or `events.xml`). Events-sourced dumps cannot recover breakout user assignments or breakout identity from the parent's events — Phase 2 fills each breakout's manifest entry from the breakout's own dump instead.
+
 **Phase 2 (post_publish)** runs after a recording format is published. It reads the Phase 1 dump, generates annotated slide PDFs via bbb-export-annotations, copies final local artifacts under the published presentation recording, uploads everything to S3, and sends an optional callback notification. Breakout rooms are processed by the parent meeting's export.
 
 ```
@@ -152,8 +154,9 @@ Everything nests under the parent meeting ID. Each meeting's export is self-cont
 
 ```
 {prefix}/{parentMeetingId}/
-    artifacts-metadata.json            # Phase 1 Postgres dump
+    artifacts-metadata.json            # Phase 1 dump (Postgres or events.xml sourced)
     access-manifest.json               # v4: meeting{}, breakouts[], errors[] (snake_case throughout)
+    events.xml                         # raw event trail (insurance copy for downstream recovery/backfill)
     recording-artifacts.fail           # present only on partial/full failure
     annotated-{presentationName}.pdf   # annotated slides
     shared-notes/
@@ -167,6 +170,7 @@ Everything nests under the parent meeting ID. Each meeting's export is self-cont
     breakouts/
         {breakoutMeetingId}/
             artifacts-metadata.json    # breakout's own dump
+            events.xml                 # breakout's own raw event trail
             annotated-{name}.pdf
             shared-notes/              # breakouts have their own shared notes
                 notes.pdf
@@ -288,8 +292,8 @@ by `artifact.meeting_id`, not by the top-level `meeting_id`. The top-level
 meeting, after all breakouts have been processed).
 
 Possible `type` values: `annotated-slides`, `shared-notes` (also carries
-`format`), `access-manifest`, `artifacts-metadata`, `raw-package`. The field
-may be absent on entries produced by older runs.
+`format`), `access-manifest`, `artifacts-metadata`, `events`, `raw-package`.
+The field may be absent on entries produced by older runs.
 
 `expected_artifacts` (paths relative to each meeting's S3 prefix) lets the
 consumer reconcile what was actually uploaded against what Phase 2 intended
@@ -297,6 +301,12 @@ to upload — useful for detecting partial failures. Every breakout from the
 Phase 1 dump appears in `breakouts[]`, including breakouts whose Phase 2
 failed (their `expected_artifacts` will be empty). The list mirrors what
 `access-manifest.json` carries.
+
+`events.xml` is deliberately **never** listed in `expected_artifacts` — it is
+an internal recovery aid, and listing it would gate downstream reconciliation
+on it. It does appear in `artifacts[]` (type `events`) when uploaded. Because
+it uploads even when every other artifact fails, the "full failure" callback
+usually still carries the `events` entries.
 
 Signed with `securitySalt` from `/etc/bigbluebutton/bbb-web.properties`.
 
@@ -351,6 +361,8 @@ Signed with `securitySalt` from `/etc/bigbluebutton/bbb-web.properties`.
 - Every declared breakout appears in `breakouts[]`, including breakouts that produced no recording. `expected_artifacts` is `[]` if Phase 2 failed for that breakout.
 - `errors[]` is always present (empty on full success). The same array is emitted in the callback envelope so the two surfaces stay consistent.
 - `users[].ext_user_id` is the external user ID the integration passed to BBB on join — the consumer's authoritative key for matching BBB users to its own records.
+- `users[]` normally comes from the Phase 1 Postgres snapshot. When that ran after BBB's purge, users are rebuilt from `events.xml` instead (see "How it works"); breakout `users[]` and identity fields (`ext_id`, `name`, timestamps) then come from each breakout's own dump, and `started_at`/`ended_at` are event-derived approximations rather than Postgres values.
+- An `errors[]` entry with `type: "users"` means **both** the Postgres snapshot and events.xml parsing failed to produce users for that scope — the corresponding `users[]` is empty and consumers should surface this to admins rather than treat the meeting as having no attendees.
 
 ## Logs
 
@@ -372,7 +384,9 @@ On partial or full artifact failure, `recording-artifacts.fail` is written local
 
 ## Troubleshooting
 
-**Phase 1 dump missing**: Check `/var/log/bigbluebutton/post_archive.log`. Common cause: Postgres data expired before post_archive ran. Phase 2 falls back to packaging raw files for external processing.
+**Phase 1 dump missing**: Check `/var/log/bigbluebutton/post_archive.log`. Postgres data expiring before post_archive runs is handled by the events.xml fallback (`source: "events.xml"` in the dump), so a missing dump now means the fallback also failed (events.xml absent or unparseable) — the raw archive will contain `artifacts-metadata.fail` with the error. Phase 2 then falls back to packaging raw files for external processing.
+
+**Manifest `users[]` empty / `errors[]` with type `users`**: Neither Postgres nor events.xml yielded participants with an `externalUserId`. The raw `events.xml` is uploaded to S3 alongside the manifest, so attendees can be re-derived downstream once the cause is fixed.
 
 **PDF generation timeout**: Check that bbb-export-annotations is running (`systemctl status bbb-export-annotations`). Increase `BBB_RECORDING_ARTIFACTS_WAIT_TIMEOUT` if PDFs are large.
 
@@ -392,7 +406,7 @@ S3 cleanup is intentionally out of scope for BBB. The downstream consumer should
 
 | File | Purpose |
 |------|---------|
-| `post_archive/post_archive_recording_artifacts.rb` | Phase 1: Postgres snapshot |
+| `post_archive/post_archive_recording_artifacts.rb` | Phase 1: Postgres snapshot (events.xml fallback) |
 | `post_publish/post_publish_recording_artifacts.rb` | Phase 2: PDF generation, S3 export |
-| `post_publish/export_recording_artifacts_eventsxml.rb` | Standalone: reconstruct dump from events.xml |
+| `export_recording_artifacts_eventsxml.rb` | Standalone: reconstruct dump from events.xml (external use; not deployed to the BBB host) |
 | `.env.example` | Config template (install to `/etc/default/bbb-recording-artifacts`) |

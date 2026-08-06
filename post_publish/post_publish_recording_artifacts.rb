@@ -290,6 +290,24 @@ class RecordingArtifactsExporter
       exports = []
       errors = []
 
+      # Phase 1 records errors of its own (e.g. users unrecoverable from both
+      # Postgres and events.xml). Surface them through the same errors[] pipe
+      # so they reach the manifest and the callback like any export error.
+      if dump
+        (dump["errors"] || []).each do |err|
+          errors << { "meeting_id" => @meeting_id, "scope" => "parent" }.merge(err)
+        end
+      end
+
+      # Raw events.xml goes to S3 unconditionally (parent here, each breakout
+      # in process_breakouts): with the raw events alongside the artifacts,
+      # the downstream consumer can re-derive attendees itself (recovery,
+      # backfill, events-format drift) without another change to these
+      # scripts. Deliberately NOT part of expected_artifacts — it's an
+      # internal recovery aid, and listing it would gate the consumer's
+      # reconciliation done-predicate on it.
+      export_events_xml(raw_dir, @meeting_id, @meeting_id, exports)
+
       # Wrap export so a raise still lets us build a manifest with errors[]
       # and fire the failure-path callback. Without this, Django would only
       # see the failure via the S3 sweep timeout.
@@ -500,6 +518,10 @@ class RecordingArtifactsExporter
         next
       end
 
+      # Raw events copy, same rationale as the parent's in run(). Applies to
+      # both the captureslides fast path and the Redis slow path.
+      export_events_xml(br_raw_dir, br_s3_subpath, br_mid, exports)
+
       expected = []
 
       captureslide_pdfs = find_captureslide_pdfs(br_raw_dir)
@@ -552,10 +574,10 @@ class RecordingArtifactsExporter
   # Artifact storage
   # =========================================================================
 
-  # Store a JSON file (currently the Phase 1 dump) to output dir and S3.
-  # type defaults to "artifacts-metadata" because that's the only filename
-  # routed through this method today. Callers that store a different JSON
-  # type should pass it explicitly.
+  # Store a metadata file (Phase 1 dump, raw events.xml) to output dir and
+  # S3. Content-agnostic copy+upload despite the name. type defaults to
+  # "artifacts-metadata" for the historical caller; callers that store a
+  # different file should pass it explicitly.
   def store_json_artifact(source_dir, filename, s3_subpath, mid, type: "artifacts-metadata")
     src = File.join(source_dir, filename)
     unless File.exist?(src)
@@ -573,6 +595,19 @@ class RecordingArtifactsExporter
     remote_file = upload_to_s3(dest, "#{s3_subpath}/#{filename}")
 
     { "meeting_id" => mid, "file" => dest, "remote_file" => remote_file, "type" => type }
+  end
+
+  # Copy the raw events.xml into the local artifacts tree and upload it to
+  # {s3_subpath}/events.xml. Non-fatal by design: events.xml is a recovery
+  # aid for the downstream consumer, so a failed copy must never fail the
+  # export or appear in errors[] — it is also excluded from
+  # expected_artifacts. It IS reported in the callback's artifacts[] (type
+  # "events") when stored, so the upload is observable.
+  def export_events_xml(raw_dir, s3_subpath, mid, exports)
+    result = store_json_artifact(raw_dir, "events.xml", s3_subpath, mid, type: "events")
+    exports << result if result
+  rescue => e
+    @logger.warn("events.xml export failed for #{mid} (non-fatal): #{e.class}: #{e.message}")
   end
 
   # Store a PDF artifact to output dir and S3.
@@ -678,6 +713,11 @@ class RecordingArtifactsExporter
     mid = meeting_ctx["meetingId"]
     breakouts = dump["breakouts"] || []
     breakout_users = dump["breakoutUsers"] || {}
+    # Dumps built from events.xml (Postgres rows purged before Phase 1 ran)
+    # carry no breakoutUsers and only the breakout meeting ids — see the
+    # fallback notes in post_archive_recording_artifacts.rb. Breakout users
+    # and identity fields are then filled from each breakout's own dump.
+    events_sourced = dump["source"] == "events.xml"
 
     @parent_expected_artifacts = expected_annotated_pdfs(dump) + expected_notes(raw_dir, mid)
     @logger.info("Building access manifest for #{mid}: #{(dump['users'] || []).length} user(s), #{breakouts.length} breakout(s), expected_artifacts=#{@parent_expected_artifacts}, errors=#{errors.length}")
@@ -697,6 +737,32 @@ class RecordingArtifactsExporter
       },
       "breakouts" => breakouts.map do |br|
         br_mid = br["meetingId"]
+        br_users = breakout_users[br_mid] || []
+
+        # The parent's events.xml has no record of breakout joins, so an
+        # events-sourced parent dump always has empty breakoutUsers. Each
+        # breakout ran its own Phase 1 against its own events.xml, so its
+        # own dump's users[] lists everyone who joined it — use that, and
+        # backfill the identity fields the parent's events.xml doesn't
+        # carry (ext_id, name, timestamps).
+        if events_sourced && br_users.empty?
+          br_dump = load_phase1_dump(File.join(@recording_dir, "raw", br_mid))
+          br_meeting = br_dump ? (br_dump["meeting"] || {}) : {}
+          br_users = br_dump ? (br_dump["users"] || []) : []
+          br = {
+            "extId" => br_meeting["extId"],
+            "name" => br_meeting["name"],
+            "startedAt" => br_meeting["startedAt"],
+            "endedAt" => br_meeting["endedAt"],
+          }.merge(br.compact)
+          if br_users.empty?
+            errors << {
+              "meeting_id" => br_mid, "scope" => "breakout:#{br_mid}", "type" => "users",
+              "error" => "no users in parent dump (events.xml-sourced) or breakout's own dump",
+            }
+          end
+        end
+
         {
           "meeting_id" => br_mid,
           "ext_id" => br["extId"],
@@ -706,7 +772,7 @@ class RecordingArtifactsExporter
           "started_at" => br["startedAt"],
           "ended_at" => br["endedAt"],
           "expected_artifacts" => @breakout_expected_artifacts[br_mid] || [],
-          "users" => (breakout_users[br_mid] || []).map { |u| normalize_user(u) },
+          "users" => br_users.map { |u| normalize_user(u) },
         }
       end,
       "errors" => errors,

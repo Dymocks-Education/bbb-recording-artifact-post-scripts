@@ -34,6 +34,13 @@
 # data Phase 2 needs into raw/{meetingId}/artifacts-metadata.json, which
 # persists with the raw archive indefinitely.
 #
+# When recording processing is deferred past the Postgres purge (rap
+# workers paused, off-peak scheduling), the meeting's rows are already
+# gone by the time this hook runs. In that case the snapshot falls back
+# to parsing the raw archive's events.xml (EventsXmlSnapshot below) so
+# the access manifest still carries the attendee list. The dump's
+# "source" field records which path produced it.
+#
 # Output: meeting context, presentations with pages + annotations, user
 # lists (for access manifests), breakout room assignments.
 #
@@ -54,6 +61,7 @@ require "optimist"
 require "json"
 require "fileutils"
 require "pg"                # Only Phase 1 needs pg; Phase 2 is Postgres-free
+require "nokogiri"          # events.xml fallback when Postgres rows are purged
 require "time"
 require File.expand_path('../../../lib/recordandplayback', __FILE__)
 
@@ -159,7 +167,212 @@ def iso_utc(expr)
   %(to_char((#{expr}) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'))
 end
 
-begin
+# ---------------------------------------------------------------------------
+# events.xml fallback snapshot
+# ---------------------------------------------------------------------------
+# Used when the meeting's Postgres rows are already gone (recording
+# processing deferred past BBB's ~60 min cascade delete). Reconstructs the
+# same dump body shape as the Postgres path from the raw archive's
+# events.xml. Kept in sync with the standalone
+# export_recording_artifacts_eventsxml.rb tool in this repo.
+#
+# Limitations vs the Postgres path:
+#   - breakoutUsers cannot be derived from the parent's events.xml (the
+#     parent's event trail doesn't record breakout joins). Phase 2 fills
+#     each breakout's manifest users from the breakout's own dump instead —
+#     each breakout room runs its own post_archive against its own
+#     events.xml.
+#   - the parent's events.xml lists only the breakout meeting ids, so
+#     breakout extId/name/startedAt/endedAt are unknown here; Phase 2
+#     backfills them from each breakout's own dump where possible.
+#   - startedAt/endedAt come from the first/last event timestamps (epoch ms
+#     attributes), not meeting.createdTime/endedAt — close, not identical.
+#   - page dimensions come from SVG viewBox parsing and default to
+#     1920x1080 when unparseable.
+module EventsXmlSnapshot
+  def self.build(raw_dir, meeting_id)
+    events_xml_path = File.join(raw_dir, "events.xml")
+    raise "events.xml not found at #{events_xml_path}" unless File.exist?(events_xml_path)
+
+    events = Nokogiri::XML(File.open(events_xml_path))
+    meeting_el = events.at_xpath("/recording/meeting")
+    raise "no /recording/meeting element in #{events_xml_path}" unless meeting_el
+
+    breakout_el = events.at_xpath("/recording/breakout")
+    breakout_rooms = events.xpath("/recording/breakoutRooms/breakoutRoom").map { |r| r.content.strip }
+    started_at, ended_at = event_time_range(events)
+
+    users = participants(events)
+    errors = []
+    if users.empty?
+      errors << {
+        "type" => "users",
+        "error" => "no participants with externalUserId found in events.xml (Postgres rows already purged)",
+      }
+    end
+
+    body = {
+      "meeting" => {
+        "meetingId" => meeting_el["id"] || meeting_id,
+        "extId" => meeting_el["externalId"],
+        "name" => meeting_el["name"],
+        "parentMeetingId" => breakout_el ? breakout_el["parentMeetingId"] : nil,
+        "sequence" => breakout_el ? breakout_el["sequence"] : nil,
+        "isBreakout" => meeting_el["breakout"] == "true",
+        "startedAt" => started_at,
+        "endedAt" => ended_at,
+      },
+      "breakouts" => breakout_rooms.map.with_index(1) { |br_mid, i| { "meetingId" => br_mid, "sequence" => i } },
+      "users" => users,
+      "breakoutUsers" => {},
+      "presentations" => presentations(events, raw_dir),
+    }
+    body["errors"] = errors unless errors.empty?
+    body
+  end
+
+  # Best-effort meeting time range from the first/last event timestamp
+  # attributes (epoch milliseconds), formatted like the Postgres path's
+  # iso_utc output. Returns [nil, nil] when timestamps are absent/garbled —
+  # downstream tolerates null timestamps.
+  def self.event_time_range(events)
+    stamps = events.xpath("/recording/event/@timestamp")
+                   .map { |a| a.value.to_i }
+                   .select(&:positive?)
+    return [nil, nil] if stamps.empty?
+    [stamps.min, stamps.max].map { |ms| Time.at(ms / 1000.0).utc.strftime("%Y-%m-%dT%H:%M:%SZ") }
+  end
+
+  # ParticipantJoinEvent → the same user shape as the Postgres "user" query.
+  # Deduped per person on externalUserId (rejoins emit multiple join events,
+  # sometimes under new internal userIds). Joiners without an externalUserId
+  # (guests, dial-in) are skipped — downstream matches attendees on the
+  # external id only. moderator is true if any of the user's join events
+  # carried the MODERATOR role.
+  def self.participants(events)
+    users = {}
+    events.xpath('/recording/event[@eventname="ParticipantJoinEvent"]').each do |event|
+      ext_id = event.at_xpath("externalUserId")&.content
+      next if ext_id.nil? || ext_id.strip.empty?
+      moderator = event.at_xpath("role")&.content == "MODERATOR"
+      if (existing = users[ext_id])
+        existing["isModerator"] ||= moderator
+        next
+      end
+      users[ext_id] = {
+        "userId" => event.at_xpath("userId")&.content,
+        "extId" => ext_id,
+        "name" => event.at_xpath("name")&.content,
+        "isModerator" => moderator,
+      }
+    end
+    users.values
+  end
+
+  def self.presentations(events, raw_dir)
+    presentations = {}
+    events.xpath('/recording/event[@eventname="ConversionCompletedEvent"]').each do |event|
+      pid = event.at_xpath("presentationName")&.content
+      next unless pid
+      presentations[pid] = { "presentationId" => pid, "name" => event.at_xpath("originalFilename")&.content || pid }
+    end
+    if presentations.empty?
+      pres_dir = File.join(raw_dir, "presentation")
+      if File.directory?(pres_dir)
+        Dir.children(pres_dir).each do |pid|
+          next unless File.directory?(File.join(pres_dir, pid))
+          presentations[pid] = { "presentationId" => pid, "name" => pid }
+        end
+      end
+    end
+
+    annotations_by_pres = annotations(events)
+    presentations.values.map do |p|
+      pid = p["presentationId"]
+      page_dims = page_dimensions(raw_dir, pid)
+      page_anns = annotations_by_pres[pid] || {}
+      all_pages = (page_dims.keys + page_anns.keys).uniq.sort
+
+      pages = all_pages.map do |pnum|
+        dims = page_dims[pnum] || { "width" => 1920.0, "height" => 1080.0 }
+        {
+          "page" => pnum,
+          "width" => dims["width"],
+          "height" => dims["height"],
+          "pageId" => "#{pid}/#{pnum}",
+          "annotations" => page_anns[pnum] || [],
+        }
+      end
+
+      p.merge("pages" => pages, "totalPages" => pages.length)
+    end
+  end
+
+  # Replays AddTldrawShapeEvent / DeleteTldrawShapeEvent in document order to
+  # get final shape state. Same approach (and caveats) as the standalone tool.
+  def self.annotations(events)
+    annotations = {}
+    events.xpath('/recording/event[@eventname="AddTldrawShapeEvent"]').each do |event|
+      pid = event.at_xpath("presentation")&.content
+      pnum = event.at_xpath("pageNumber")&.content&.to_i
+      sid = event.at_xpath("shapeId")&.content
+      raw = event.at_xpath("shapeData")&.content
+      uid = event.at_xpath("userId")&.content
+      next unless pid && pnum && sid && raw
+      begin
+        data = JSON.parse(raw)
+      rescue => e
+        BigBlueButton.logger.warn("Skipping malformed shapeData (pres=#{pid} page=#{pnum} shape=#{sid}): #{e.class}: #{e.message}")
+        next
+      end
+      wb_id = event.at_xpath("whiteboardId")&.content || "#{pid}/#{pnum}"
+      annotations[pid] ||= {}
+      annotations[pid][pnum] ||= {}
+      annotations[pid][pnum][sid] = { "id" => sid, "annotationInfo" => data, "wbId" => wb_id, "userId" => uid }
+    end
+    events.xpath('/recording/event[@eventname="DeleteTldrawShapeEvent"]').each do |event|
+      pid = event.at_xpath("presentation")&.content
+      pnum = event.at_xpath("pageNumber")&.content&.to_i
+      sid = event.at_xpath("shapeId")&.content
+      next unless pid && pnum && sid
+      annotations.dig(pid, pnum)&.delete(sid)
+    end
+    result = {}
+    annotations.each do |pid, pages|
+      result[pid] = {}
+      pages.each { |pnum, shapes| result[pid][pnum] = shapes.values }
+    end
+    result
+  end
+
+  def self.page_dimensions(raw_dir, pres_id)
+    svgs_dir = File.join(raw_dir, "presentation", pres_id, "svgs")
+    pages = {}
+    return pages unless File.directory?(svgs_dir)
+    Dir.glob(File.join(svgs_dir, "slide*.svg")).each do |svg|
+      pnum = File.basename(svg, ".svg").sub("slide", "").to_i
+      next if pnum < 1
+      begin
+        header = File.read(svg, 1024)
+      rescue => e
+        BigBlueButton.logger.warn("Could not read SVG #{svg}: #{e.class}: #{e.message}")
+        next
+      end
+      if (m = header.match(/viewBox="0\s+0\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)"/))
+        pages[pnum] = { "width" => m[1].to_f, "height" => m[2].to_f }
+      else
+        BigBlueButton.logger.warn("Could not parse viewBox from #{svg}; page dimensions will default to 1920x1080")
+      end
+    end
+    pages
+  end
+end
+
+# Snapshot from Postgres. Returns the dump body hash (meeting, breakouts,
+# users, breakoutUsers, presentations), or nil when the meeting's rows are
+# already gone (cascade-deleted). Raises on connection/config/query failure.
+# The caller falls back to events.xml in both the nil and raise cases.
+def postgres_snapshot(meeting_id)
   pg_params = detect_postgres_params
   raise "Cannot detect Postgres connection parameters from #{BBB_APPS_AKKA_CONFIG}" unless pg_params
 
@@ -196,8 +409,8 @@ begin
   SQL
 
   unless meeting_ctx
-    BigBlueButton.logger.info("Meeting #{meeting_id} not found in Postgres, skipping snapshot")
-    exit 0
+    BigBlueButton.logger.info("Meeting #{meeting_id} not found in Postgres (likely purged after meeting end)")
+    return nil
   end
 
   BigBlueButton.logger.info("Meeting times for [#{meeting_id}]: #{meeting_ctx['startedAt']} -> #{meeting_ctx['endedAt']}")
@@ -345,6 +558,36 @@ begin
     pres["pages"] = pages
   end
 
+  {
+    "meeting" => meeting_ctx,
+    "breakouts" => breakouts,
+    "users" => users,
+    "breakoutUsers" => breakout_users,
+    "presentations" => presentations,
+  }
+ensure
+  conn&.close
+end
+
+begin
+  snapshot = nil
+  source = "postgres"
+  begin
+    snapshot = postgres_snapshot(meeting_id)
+  rescue => e
+    BigBlueButton.logger.warn("Postgres snapshot for [#{meeting_id}] failed: #{e.class}: #{e.message}; falling back to events.xml")
+  end
+
+  if snapshot.nil?
+    # Deferred-processing case: BBB purges the meeting's Postgres rows
+    # ~60 min after it ends, so a post_archive run hours later finds
+    # nothing. Reconstruct what we can from the raw events.xml so the
+    # access manifest still carries the attendee list.
+    source = "events.xml"
+    BigBlueButton.logger.info("Building events.xml fallback snapshot for [#{meeting_id}]")
+    snapshot = EventsXmlSnapshot.build(raw_dir, meeting_id)
+  end
+
   # ---------------------------------------------------------------------------
   # Assemble and write dump
   # ---------------------------------------------------------------------------
@@ -355,24 +598,21 @@ begin
   dump = {
     "version" => 1,
     "dumpedAt" => Time.now.iso8601,
+    "source" => source,
     "meetingId" => meeting_id,
-    "meeting" => meeting_ctx,
-    "breakouts" => breakouts,
-    "users" => users,
-    "breakoutUsers" => breakout_users,
-    "presentations" => presentations,
-  }
+  }.merge(snapshot)
 
   tmp = "#{output_file}.tmp"
   File.write(tmp, JSON.pretty_generate(dump) + "\n")
   File.rename(tmp, output_file)
   FileUtils.rm_f(fail_file)
 
+  presentations = dump["presentations"] || []
   total_annotations = presentations.sum { |p| (p["pages"] || []).sum { |pg| (pg["annotations"] || []).length } }
   BigBlueButton.logger.info(
-    "Phase 1 snapshot for [#{meeting_id}]: " \
+    "Phase 1 snapshot for [#{meeting_id}] (source=#{source}): " \
     "#{presentations.length} presentation(s), #{total_annotations} annotation(s), " \
-    "#{users.length} user(s), #{breakouts.length} breakout(s) -> #{output_file}"
+    "#{(dump["users"] || []).length} user(s), #{(dump["breakouts"] || []).length} breakout(s) -> #{output_file}"
   )
 
   # ---------------------------------------------------------------------------
@@ -409,8 +649,6 @@ rescue => e
   rescue => marker_error
     BigBlueButton.logger.warn("Could not write #{fail_file}: #{marker_error.class}: #{marker_error.message}")
   end
-ensure
-  conn&.close
 end
 
 BigBlueButton.logger.info("Phase 1 artifacts snapshot for [#{meeting_id}] ends")
